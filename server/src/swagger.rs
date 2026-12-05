@@ -95,7 +95,7 @@ pub struct ParameterSchema {
     pub format: Option<String>,
     #[serde(default)]
     pub default: Option<serde_json::Value>,
-    #[serde(default, rename = "enum")]
+    #[serde(default, rename = "enum", deserialize_with = "deserialize_enum_values")]
     pub enum_values: Option<Vec<String>>,
 }
 
@@ -145,7 +145,7 @@ pub struct SchemaProperty {
     pub format: Option<String>,
     #[serde(default)]
     pub default: Option<serde_json::Value>,
-    #[serde(default, rename = "enum")]
+    #[serde(default, rename = "enum", deserialize_with = "deserialize_enum_values")]
     pub enum_values: Option<Vec<String>>,
     #[serde(default)]
     pub nullable: Option<bool>,
@@ -179,6 +179,25 @@ pub struct Components {
     pub security_schemes: Option<HashMap<String, serde_json::Value>>,
     #[serde(default)]
     pub parameters: Option<HashMap<String, serde_json::Value>>,
+}
+
+/// Deserialize an OpenAPI `enum` array while tolerating `null` members
+/// (the OpenAPI 3.0 idiom for nullable enum values, e.g.
+/// `"enum": ["http", "tcp", null]`).
+/// Non-string members are dropped; if no string values remain the enum is
+/// treated as absent.
+fn deserialize_enum_values<'de, D>(deserializer: D) -> Result<Option<Vec<String>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let values = Option::<Vec<serde_json::Value>>::deserialize(deserializer)?;
+    Ok(values.and_then(|vals| {
+        let strings: Vec<String> = vals
+            .into_iter()
+            .filter_map(|v| v.as_str().map(str::to_string))
+            .collect();
+        (!strings.is_empty()).then_some(strings)
+    }))
 }
 
 /// Wrapper for the full Swagger document with swaggerDoc field
@@ -477,6 +496,60 @@ mod tests {
     fn test_extract_path_params() {
         let params = extract_path_params("/org/{orgId}/site/{siteId}/resource/{resourceId}");
         assert_eq!(params, vec!["orgId", "siteId", "resourceId"]);
+    }
+
+    #[test]
+    fn test_parse_spec_with_nullable_enum() {
+        // OpenAPI 3.0 expresses nullable enum members as a `null` entry in
+        // the `enum` array (e.g. Pangolin's `mode` property on
+        // POST /target/{targetId}). Deserialization must tolerate them.
+        let json = r#"{
+            "openapi": "3.0.0",
+            "info": {"title": "Test API", "version": "1.0"},
+            "paths": {
+                "/target/{targetId}": {
+                    "post": {
+                        "requestBody": {
+                            "content": {
+                                "application/json": {
+                                    "schema": {
+                                        "type": "object",
+                                        "properties": {
+                                            "mode": {
+                                                "type": "string",
+                                                "nullable": true,
+                                                "enum": ["http", "tcp", null]
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }"#;
+
+        let spec = SwaggerSpec::from_json(json).expect("nullable enum must not fail parsing");
+        assert_eq!(spec.info.title, "Test API");
+
+        let endpoint = spec
+            .extract_endpoints()
+            .into_iter()
+            .find(|e| e.method == HttpMethod::Post)
+            .expect("POST /target/{targetId} endpoint extracted");
+        let body = endpoint
+            .request_body
+            .as_ref()
+            .expect("request body extracted");
+        let mode = body
+            .properties
+            .get("mode")
+            .expect("mode property extracted");
+        assert_eq!(
+            mode.enum_values,
+            Some(vec!["http".to_string(), "tcp".to_string()])
+        );
     }
 
     #[test]
